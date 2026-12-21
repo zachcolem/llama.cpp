@@ -1,6 +1,8 @@
 # AGX Mesh changes to llama.cpp
 
-This branch starts at upstream llama.cpp commit `e922afc6eaafefa3aafe1ef5a806643171b46841`. The three code commits add experimental tensor-split inference changes, optional TCP pipelining for queued tensor reads, and a fix that makes the rank-zero bootstrap listener use the RPC server's bind address. See the [upstream RPC guide](tools/rpc/README.md) for the existing server options and device setup.
+This branch starts at upstream llama.cpp commit `e922afc6eaafefa3aafe1ef5a806643171b46841`. The four code commits add experimental tensor-split inference changes, optional TCP pipelining for queued tensor reads, a fix that makes the rank-zero bootstrap listener use the RPC server's bind address, and a Qwen4 MTP catch-up optimization. See the [upstream RPC guide](tools/rpc/README.md) for the existing server options and device setup.
+
+When the Qwen4 MTP draft context requests masked hidden states and zero output rows during catch-up, its graph keeps the KV cache and index updates and skips layers whose outputs are unused. The optimization is compiled into this build and requires no `kv.so` preload.
 
 ## Build a CPU configuration on macOS
 
