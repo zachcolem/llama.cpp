@@ -806,6 +806,8 @@ private:
 
     size_t n_coalesced_writes = 0; // GGML_RPC_COALESCE statistics, dispatcher thread only
     size_t n_coalesced_cmds   = 0;
+    size_t n_pipelined_writes = 0; // GGML_RPC_PIPELINE_GETS statistics (printed with GGML_RPC_COALESCE=2)
+    size_t n_pipelined_cmds   = 0;
 
     std::atomic_uint busy_spin_users = 0;
     std::atomic_bool running;
@@ -984,6 +986,70 @@ void rpc_dispatcher::work() {
             }
             msg_ptr = held;
         }
+        // GGML_RPC_PIPELINE_GETS=1: commands that return data and are queued back to back (the small GET_TENSORs
+        // after a graph) go out in one TCP write, and their replies are read in order afterwards.
+        // Queue order is kept and the byte stream in both directions is the same as one request and reply at a time,
+        // so the server is unchanged. Saves one link round trip per command after the first.
+        // Off by default. Errors are fatal exactly as on the serial path: once requests are on the wire they cannot be resent.
+        static const bool pipeline = [] { const char * v = getenv("GGML_RPC_PIPELINE_GETS"); return v && atoi(v) >= 1; }();
+        static constexpr size_t PIPELINE_MAX_REQ   = 16*1024; // per request frame
+        static constexpr size_t PIPELINE_MAX_REPLY = 64*1024; // all replies of a batch; well under the socket buffers
+        auto can_pipe = [&](const rpc_msg & m) {
+            return m.cmd != RPC_CMD_NONE && m.output && m.payload_size == 0 && frame_size(m) <= PIPELINE_MAX_REQ;
+        };
+        if (pipeline && can_pipe(*msg_ptr) && msg_ptr->output_size <= PIPELINE_MAX_REPLY && !strcmp(sock->transport_name(), "TCP")) {
+            std::vector<rpc_msg_ptr> batch = { msg_ptr };
+            size_t reply_bytes = msg_ptr->output_size;
+            rpc_msg_ptr held;
+            while (true) {
+                rpc_msg_ptr next;
+                if (!queue.try_pop(&next)) {
+                    break;
+                }
+                if (!can_pipe(*next) || reply_bytes + next->output_size > PIPELINE_MAX_REPLY) {
+                    held = next; // processed below, after the batch, in queue order
+                    break;
+                }
+                reply_bytes += next->output_size;
+                batch.push_back(next);
+            }
+            if (batch.size() > 1) {
+                std::vector<uint8_t> buf;
+                for (auto & m : batch) {
+                    const uint8_t  cmd_byte = m->cmd;
+                    const uint64_t request_size = m->input_size;
+                    buf.push_back(cmd_byte);
+                    buf.insert(buf.end(), (const uint8_t *) &request_size, (const uint8_t *) &request_size + sizeof(request_size));
+                    if (m->input_size) {
+                        buf.insert(buf.end(), (const uint8_t *) m->input.get(), (const uint8_t *) m->input.get() + m->input_size);
+                    }
+                }
+                LOG_DBG3("[%s] pipelined %zu commands, %zu bytes out, %zu bytes back\n", __func__, batch.size(), buf.size(), reply_bytes);
+                RPC_STATUS_ASSERT(sock->send_data(buf.data(), buf.size()) && sock->flush());
+                n_pipelined_writes++;
+                n_pipelined_cmds += batch.size();
+                for (auto & m : batch) {
+                    uint64_t out_size = 0;
+                    RPC_STATUS_ASSERT(sock->recv_data(&out_size, sizeof(out_size)));
+                    RPC_STATUS_ASSERT(out_size == m->output_size);
+                    RPC_STATUS_ASSERT(m->output_size == 0 || sock->recv_data(m->output, m->output_size));
+                    m->completion.set_value();
+                    queue.completed();
+                }
+                last_cmd = std::chrono::steady_clock::now();
+                if (!held) {
+                    continue;
+                }
+                msg_ptr = held;
+            } else if (held) {
+                // nothing to pipeline with: this command goes the usual way, then the one already taken off the queue
+                RPC_STATUS_ASSERT(send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size));
+                msg_ptr->completion.set_value();
+                queue.completed();
+                last_cmd = std::chrono::steady_clock::now();
+                msg_ptr = held;
+            }
+        }
         if (msg_ptr->cmd != RPC_CMD_NONE) {
             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
@@ -1019,6 +1085,10 @@ rpc_dispatcher::~rpc_dispatcher() {
     static const bool stats = [] { const char * v = getenv("GGML_RPC_COALESCE"); return v && atoi(v) == 2; }();
     if (stats && n_coalesced_writes > 0) {
         fprintf(stderr, "RPC coalesce: %zu commands in %zu writes\n", n_coalesced_cmds, n_coalesced_writes);
+    }
+    static const bool pipe_stats = [] { const char * v = getenv("GGML_RPC_PIPELINE_GETS"); return v && atoi(v) == 2; }();
+    if (pipe_stats && n_pipelined_writes > 0) {
+        fprintf(stderr, "RPC pipeline: %zu commands in %zu writes\n", n_pipelined_cmds, n_pipelined_writes);
     }
 }
 
