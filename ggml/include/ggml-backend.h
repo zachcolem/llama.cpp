@@ -457,6 +457,12 @@ extern "C" {
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
     typedef struct ggml_backend_meta_split_state(*ggml_backend_meta_get_split_state_t)(const struct ggml_tensor * tensor, void * userdata);
 
+    // Select a second lifetime for external views of static meta buffers
+    // on the calling thread. Restore the returned value after scheduling.
+    GGML_API bool ggml_backend_meta_set_alternate_views(bool enabled);
+    // Generalization: select view set 0 (default), 1 (MTP drafts) or 2.. (per-width schedulers). Returns the previous set.
+    GGML_API int  ggml_backend_meta_set_view_set(int set);
+
     // create a new meta device from "simple" devices, meta buffer type/buffer/backend is then derived from this:
     // TODO: this looks a bit strange - a backend API creates a device. I think we should try
     //       express this as a backend registry functionality instead

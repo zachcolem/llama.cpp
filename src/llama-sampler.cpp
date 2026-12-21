@@ -605,6 +605,8 @@ static llama_sampler_backend_probe llama_sampler_backend_probe_graph(
         /*.probs        =*/ nullptr,
         /*.sampled      =*/ nullptr,
         /*.candidates   =*/ with_candidates ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_candidates) : nullptr,
+        /*.n_parts      =*/ 0,
+        /*.n_parts_extra =*/ 0,
     };
 
     if (sampler->iface->backend_reset) {
@@ -731,6 +733,10 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     delete chain;
 }
 
+// per-device top-k (SPLIT_MODE_TENSOR), see llama_sampler_chain_backend_init
+static int32_t llama_sampler_top_k_get_k(const struct llama_sampler * smpl);
+static int32_t llama_sampler_logit_bias_n_lowering(const struct llama_sampler * smpl);
+
 static bool llama_sampler_chain_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -744,8 +750,36 @@ static bool llama_sampler_chain_backend_init(
     bool res = true;
     bool backend_prefix = true;
 
+    // With the logits split across devices only a leading top-k can run on the backend: each device returns
+    // the top-k of its slice and the host applies the chain, top-k included, to the union.
+    const bool parts = chain->i_parts == -2;
+    chain->i_parts = -1;
+    chain->n_parts_extra = 0;
+
     for (auto & smpl : chain->samplers) {
         bool cur_prefix = backend_prefix;
+
+        if (parts && cur_prefix && smpl.ptr->iface != &llama_sampler_empty_i) {
+            const char * name     = llama_sampler_name(smpl.ptr);
+            const bool   is_top_k = strcmp(name, "top-k") == 0;
+            // A logit bias before the top-k stays on the host. When it only lowers logits (suppressed tokens,
+            // -inf for end of generation) the result is still exact if every device returns one more candidate
+            // per biased token: the bias can push at most that many out of a device's top-k.
+            const int32_t n_lowering = strcmp(name, "logit-bias") == 0 ? llama_sampler_logit_bias_n_lowering(smpl.ptr) : -1;
+            smpl.is_backend = false;
+            res             = false;
+            if (n_lowering >= 0) {
+                chain->n_parts_extra += n_lowering;
+                continue;
+            }
+            // 64: the widest selection the device kernels keep
+            if (is_top_k && llama_sampler_top_k_get_k(smpl.ptr) + chain->n_parts_extra <= 64 &&
+                    smpl.ptr->iface->backend_init(smpl.ptr, buft, n_outputs_max_per_seq)) {
+                chain->i_parts = (int32_t) (&smpl - chain->samplers.data());
+            }
+            backend_prefix  = false;
+            continue;
+        }
 
         // to be able to run a sampler on the backend, it has to:
         // - have the .backend_init() API implemented
@@ -799,12 +833,26 @@ static void llama_sampler_chain_backend_apply(
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
 
     for (auto & smpl : chain->samplers) {
-        if (!smpl.is_backend) {
+        const int32_t i = (int32_t) (&smpl - chain->samplers.data());
+        const bool is_parts = chain->i_parts == i;
+
+        if (!smpl.is_backend && !is_parts) {
+            if (i < chain->i_parts) {
+                continue; // a host-side sampler before the per-device top-k (empty, or a lowering logit bias)
+            }
             break;
+        }
+
+        if (is_parts) {
+            data->n_parts_extra = chain->n_parts_extra;
         }
 
         if (smpl.ptr->iface->backend_apply) {
             smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
+        }
+
+        if (is_parts) {
+            break;
         }
     }
 }
@@ -879,8 +927,20 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
             /* .cur                  = */ {},
             /* .t_sample_us          = */ 0,
             /* .n_sample             = */ 0,
+            /* .i_parts              = */ -1,
         }
     );
+}
+
+void llama_sampler_backend_parts(llama_sampler * sampler) {
+    GGML_ASSERT(sampler != nullptr);
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+
+    ((llama_sampler_chain *) sampler->ctx)->i_parts = -2;
+}
+
+bool llama_sampler_backend_parts_ok(const llama_sampler * sampler) {
+    return ((const llama_sampler_chain *) sampler->ctx)->i_parts >= 0;
 }
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
@@ -1448,6 +1508,10 @@ struct llama_sampler_top_k : public llama_sampler_backend {
     const int32_t k;
 };
 
+static int32_t llama_sampler_top_k_get_k(const struct llama_sampler * smpl) {
+    return ((const llama_sampler_top_k *) smpl->ctx)->k;
+}
+
 static const char * llama_sampler_top_k_name(const struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
     return sctx->get_name();
@@ -1489,6 +1553,23 @@ static void llama_sampler_top_k_backend_apply(
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+
+    if (data->n_parts > 1) {
+        // One column per device. Each device returns the top-k of its own slice, with indices local to the
+        // slice; llama_context adds the slice offsets after the copy to the host.
+        const int64_t n_part = logits->ne[0] / data->n_parts;
+        GGML_ASSERT(n_part * data->n_parts == logits->ne[0] && data->candidates == nullptr);
+
+        struct ggml_tensor * top_k = ggml_top_k(ctx, ggml_reshape_2d(ctx, logits, n_part, data->n_parts), std::min<int64_t>(sctx->k + data->n_parts_extra, n_part));
+        ggml_set_name(top_k, "top_k_parts");
+
+        data->candidates = top_k;
+        data->logits     = ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, n_part, data->n_parts), top_k);
+        ggml_set_name(data->logits, "top_k_parts_rows");
+
+        GGML_UNUSED(gf);
+        return;
+    }
 
     struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
     ggml_set_name(top_k, "top_k");
@@ -3889,6 +3970,17 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
     struct ggml_tensor * inp_logit_bias;
     struct ggml_tensor * inp_logit_idxs;
 };
+
+// number of biased tokens when no bias raises a logit, else -1
+static int32_t llama_sampler_logit_bias_n_lowering(const struct llama_sampler * smpl) {
+    const auto * sctx = (const llama_sampler_logit_bias *) smpl->ctx;
+    for (const auto & lb : sctx->logit_bias) {
+        if (!(lb.bias <= 0.0f)) {
+            return -1;
+        }
+    }
+    return (int32_t) sctx->logit_bias.size();
+}
 
 static const char * llama_sampler_logit_bias_name(const struct llama_sampler * smpl) {
     auto * ctx = (llama_sampler_logit_bias *) smpl->ctx;

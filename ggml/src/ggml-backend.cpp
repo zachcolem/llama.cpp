@@ -2396,10 +2396,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        // A run of synchronous host -> meta tensor sets only needs one wait
+        // for the previous user of the destination buffers. Keep the regular
+        // path for events, prefetch, weights and any non-host source.
+        bool meta_ready = false;
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                if (sched->n_copies == 1 && ggml_backend_is_meta(split_backend) &&
+                        sched->events[split_backend_id][sched->cur_copy] == NULL &&
+                        sched->n_prefetched == 0 && input->buffer && ggml_backend_buffer_is_host(input->buffer)) {
+                    ggml_backend_t src = ggml_backend_sched_get_tensor_backend(sched, input);
+                    if (ggml_backend_dev_type(ggml_backend_get_device(src)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        if (!meta_ready) {
+                            ggml_backend_synchronize(split_backend);
+                            meta_ready = true;
+                        }
+                        if (!(input->flags & GGML_TENSOR_FLAG_INPUT)) {
+                            ggml_backend_synchronize(src);
+                        }
+                        ggml_backend_tensor_copy(input, ggml_backend_sched_split_input_copy(sched, split, input_id));
+                        continue;
+                    }
+                }
+                meta_ready = false;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }

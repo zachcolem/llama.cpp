@@ -553,7 +553,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
-    dst->rng        = src->rng;
+    // not the rejection stream: a restore precedes a checkpoint replay, and the draws of the verify being rolled
+    // back already decided which tokens the replay re-accepts. Rewinding would hand the same draws to the next
+    // verify, which then depends on the previous outcome and no longer samples the target distribution.
     dst->t_total_us = src->t_total_us;
 }
 
@@ -751,6 +753,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     // draws come from the sampler's own stream, so they stay independent of what was drafted
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     std::vector<llama_token_data> residual;
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
@@ -803,6 +807,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            // as in common_sampler_sample_and_accept_n: the tokens after an EOG are not output and would stay in the context
+            if (llama_vocab_is_eog(vocab, draft[i]) && i + 1 < draft.size()) {
+                return result;
+            }
             continue;
         }
 

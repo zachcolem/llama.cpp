@@ -418,6 +418,31 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+// Static buffers (notably KV) can hold views from several live allocations.
+// Keep independent rotation and generation tracking for each. Only the
+// scheduler thread creates or looks up these views, before RPC dispatch.
+// Set 0 is the ordinary scheduler, 1 the MTP drafts (LLAMA_MTP_REUSE), and
+// 2.. the per-width schedulers (LLAMA_WIDTH_SLOTS).
+static thread_local int view_set = 0;
+
+int ggml_backend_meta_set_view_set(int set) {
+    GGML_ASSERT(set >= 0);
+    const int previous = view_set;
+    view_set = set;
+    return previous;
+}
+
+bool ggml_backend_meta_set_alternate_views(bool enabled) {
+    return ggml_backend_meta_set_view_set(enabled ? 1 : 0) != 0;
+}
+
+struct meta_view_storage {
+    ggml_backend_meta_simple_tensor_container containers[2];
+    std::shared_ptr<int> generation = std::make_shared<int>(0);
+    int current = 0;
+    int next = 0;
+};
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -427,9 +452,14 @@ struct ggml_backend_meta_buffer_context {
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
-    int stc_compute_index      = 0;
-    int stc_compute_index_next = 0;
+    meta_view_storage primary;
+    // further view sets, created on first use
+    std::map<int, meta_view_storage> others;
+
+    meta_view_storage & views() {
+        return view_set == 0 || stc_static.ctxs.empty() ? primary : others[view_set];
+    }
+
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -445,7 +475,7 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_compute_0,
             ggml_backend_meta_simple_tensor_container & stc_compute_1,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+            : stc_static(std::move(stc_static)), primary{{std::move(stc_compute_0), std::move(stc_compute_1)}} {
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -458,7 +488,14 @@ struct ggml_backend_meta_buffer_context {
         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
             return stc_static;
         }
-        return stc_compute[stc_compute_index];
+        auto & storage = views();
+        auto & container = storage.containers[storage.current];
+        if (container.ctxs.empty()) {
+            // Allocate only for static buffers that actually get external views.
+            const ggml_init_params params = {ggml_get_mem_size(primary.containers[0].ctxs[0].get()), nullptr, true};
+            container = ggml_backend_meta_simple_tensor_container(params, bufs.size());
+        }
+        return container;
     }
 };
 
@@ -820,6 +857,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_get_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            return src_ss[0];
+        }
+        // batched rows: dim d >= 2 of the data pairs with dim d-1 of the indices, so both split along the batch
+        // keep every device's rows and indices together
+        if (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 && src_ss[0].axis < GGML_MAX_DIMS &&
+                src_ss[1].axis == src_ss[0].axis - 1 && src_ss[0].n_segments == 1 && src_ss[1].n_segments == 1) {
             return src_ss[0];
         }
         return handle_generic(src_ss, /*scalar_only =*/ true);
@@ -1267,6 +1310,57 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
         buf_ctx->split_state_cache.clear();
         it = buf_ctx->split_state_cache.end();
+
+        // Refill the cache bottom-up with an explicit stack. A graph that is retained and rebuilt with a change only
+        // near its end (e.g. new sampler nodes) otherwise recomputes its whole ancestry recursively and can overflow
+        // the stack. Visits the same tensors as the recursion: sources (and view sources) that have no valid entry.
+        auto valid = [](const ggml_tensor * t, bool sync) {
+            const auto * bc = (const ggml_backend_meta_buffer_context *) t->buffer->context;
+            auto e = bc->split_state_cache.find(std::make_pair(t, sync));
+            return e != bc->split_state_cache.end() && memcmp(e->second.second, (const char *) t, sizeof(e->second.second)) == 0;
+        };
+        auto edges = [&](const ggml_tensor * t, std::vector<std::pair<const ggml_tensor *, bool>> & out) {
+            out.clear();
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (t->src[i] != nullptr && t->src[i] != t && ggml_backend_buffer_is_meta(t->src[i]->buffer)) {
+                    out.emplace_back(t->src[i], true);
+                }
+            }
+            if (t->view_src != nullptr && t->view_src != t && ggml_backend_buffer_is_meta(t->view_src->buffer)) {
+                out.emplace_back(t->view_src, true);
+            }
+        };
+        struct frame {
+            const ggml_tensor * t;
+            std::vector<std::pair<const ggml_tensor *, bool>> next;
+            size_t i = 0;
+        };
+        std::vector<frame> stack(1);
+        stack[0].t = tensor;
+        edges(tensor, stack[0].next);
+        std::set<const ggml_tensor *> seen = {tensor};
+        std::vector<const ggml_tensor *> order;
+        while (!stack.empty()) {
+            frame & f = stack.back();
+            if (f.i == f.next.size()) {
+                if (f.t != tensor) {
+                    order.push_back(f.t);
+                }
+                stack.pop_back();
+                continue;
+            }
+            const auto [src, sync] = f.next[f.i++];
+            if (!seen.insert(src).second || valid(src, sync)) {
+                continue;
+            }
+            frame g;
+            g.t = src;
+            edges(src, g.next);
+            stack.push_back(std::move(g));
+        }
+        for (const ggml_tensor * t : order) {
+            ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
+        }
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
@@ -1505,7 +1599,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+    auto & views = buf_ctx->views();
+    if (views.current != views.next) {
+        views.generation = std::make_shared<int>(0);
+        views.current = views.next;
+    }
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
@@ -1619,6 +1717,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// GGML_META_REMOTE_FIRST=1: issue per-rank work (graph dispatch, mirrored inputs) from the last rank down to rank 0.
+// The last ranks are the remote ones on a two-host split (rank 0 is local to the client), so their commands enter
+// their RPC queues first. Order of independent per-rank calls only; every rank receives the same commands.
+static size_t ggml_backend_meta_rank_order(size_t k, size_t n) {
+    static const bool remote_first = [] { const char * v = getenv("GGML_META_REMOTE_FIRST"); return v && atoi(v) == 1; }();
+    return remote_first ? n - 1 - k : k;
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1709,13 +1815,15 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            for (size_t j = 0; j < n_bufs; j++) {
+            for (size_t k = 0; k < n_bufs; k++) {
+                const size_t j = ggml_backend_meta_rank_order(k, n_bufs);
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 ggml_backend_tensor_set(simple_tensor, data, offset, size);
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
-            for (size_t j = 0; j < n_bufs; j++) {
+            for (size_t k = 0; k < n_bufs; k++) {
+                const size_t j = ggml_backend_meta_rank_order(k, n_bufs);
                 if (split_state.ne[j] != 0) {
                     ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                     ggml_backend_tensor_set(simple_tensor, data, offset, size);
@@ -1777,22 +1885,27 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             const int64_t row_count = size   / row_stride;
             GGML_ASSERT(row_start + row_count <= tensor->ne[1]);
 
+            // A single row with one repeated segment is itself a 2D copy:
+            // each device stores its pieces consecutively, and the host
+            // interleaves them. Avoid an RPC round trip per repetition.
+            const bool fold = row_count == 1 && split_state.n_segments == 1;
+            const size_t copies = fold ? split_state.nr[0] : row_count;
             const int64_t blck_size = ggml_blck_size(tensor->type);
             for (size_t s = 0; s < split_state.n_segments; s++) {
-                for (size_t r = 0; r < split_state.nr[s]; r++) {
+                for (size_t r = 0; r < (fold ? 1 : split_state.nr[s]); r++) {
                     for (size_t j = 0; j < n_bufs; j++) {
                         const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                         GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
                         const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
                         ggml_backend_tensor_get_2d(simple_tensor, (char *) data + offset_data,
                             simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
-                            row_count, simple_tensor->nb[1], tensor->nb[1]);
+                            copies, fold ? nbytes : simple_tensor->nb[1], fold ? row_stride / copies : row_stride);
                         offset_data       += nbytes;
                         simple_offsets[j] += nbytes;
                     }
                 }
             }
-            GGML_ASSERT(offset_data*row_count == size);
+            GGML_ASSERT(offset_data*copies == size);
             return;
         }
         GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
@@ -2030,6 +2143,92 @@ struct ggml_backend_meta_context {
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
 
+    // A small scheduler split (e.g. convolution inputs) between large splits
+    // should not evict their per-rank graphs. Keep just one extra slot, bounded
+    // by node count because graph storage scales with nodes * subgraphs.
+    struct graph_slot {
+        ggml_context_ptr ctx;
+        std::vector<ggml_cgraph *> cgraphs_aux;
+        std::vector<ggml_tensor *> nodes_aux;
+        std::vector<std::vector<cgraph_config>> graphs;
+        std::vector<std::vector<ggml_tensor *>> nodes;
+        std::vector<std::weak_ptr<int>> generations;
+        int max_nnodes = 0;
+        size_t max_subgraphs = 0;
+        size_t n_subgraphs = 0;
+        uint64_t uid = 0;
+    } alternate;
+    std::vector<std::weak_ptr<int>> generations;
+    bool small_active = false;
+
+    void swap_slot(graph_slot & other) {
+        other.graphs.resize(backend_configs.size());
+        other.nodes.resize(backend_configs.size());
+        for (size_t j = 0; j < backend_configs.size(); ++j) {
+            backend_configs[j].cgraphs.swap(other.graphs[j]);
+            backend_configs[j].nodes.swap(other.nodes[j]);
+        }
+        ctx.swap(other.ctx);
+        cgraphs_aux.swap(other.cgraphs_aux);
+        nodes_aux.swap(other.nodes_aux);
+        generations.swap(other.generations);
+        std::swap(max_nnodes, other.max_nnodes);
+        std::swap(max_subgraphs, other.max_subgraphs);
+        std::swap(n_subgraphs, other.n_subgraphs);
+        std::swap(uid, other.uid);
+    }
+
+    void select_slot(bool small) {
+        if (small_active == small) {
+            return;
+        }
+        small_active = small;
+        swap_slot(alternate);
+    }
+
+    // GGML_META_PLAN_SLOTS=N: instead of the small/large pair, keep up to N
+    // further plans keyed by graph UID and evict the least recently used.
+    // Their subgraphs are sized to fit (not max nodes x max subgraphs).
+    const size_t plan_slots = [] {
+        const char * v = getenv("GGML_META_PLAN_SLOTS");
+        return v ? (size_t) std::max(0, atoi(v)) : (size_t) 0;
+    }();
+    std::vector<graph_slot> plans;
+    std::vector<uint64_t>   plan_used;
+    uint64_t                plan_clock = 0;
+
+    void select_plan(uint64_t graph_uid) {
+        if (graph_uid == 0 || graph_uid == uid) {
+            return;
+        }
+        size_t pick = plans.size();
+        for (size_t i = 0; i < plans.size(); ++i) {
+            if (plans[i].uid == graph_uid) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick == plans.size()) {
+            if (plans.size() < plan_slots) {
+                plans.emplace_back();
+                plan_used.push_back(0);
+            } else {
+                pick = std::min_element(plan_used.begin(), plan_used.end()) - plan_used.begin();
+            }
+        }
+        // the stored slot now holds the plan used last
+        swap_slot(plans[pick]);
+        plan_used[pick] = ++plan_clock;
+    }
+
+    // Preserve RPC UIDs even when a graph falls out of the two local slots.
+    struct subgraph_uid {
+        uint64_t uid;
+        int      offset;
+        int      n_nodes;
+    };
+    std::map<uint64_t, std::vector<subgraph_uid>> subgraph_uids;
+
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
@@ -2126,13 +2325,15 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
-            for (size_t j = 0; j < n_backends; j++) {
+            for (size_t k = 0; k < n_backends; k++) {
+                const size_t j = ggml_backend_meta_rank_order(k, n_backends);
                 ggml_backend_tensor_set_async(
                     ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
             }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_NONE: {
-            for (size_t j = 0; j < n_backends; j++) {
+            for (size_t k = 0; k < n_backends; k++) {
+                const size_t j = ggml_backend_meta_rank_order(k, n_backends);
                 if (split_state.ne[j] != 0) {
                     ggml_backend_tensor_set_async(
                         ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
@@ -2213,7 +2414,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
-    const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    // The MTP backend has no large verify graph. Keep the draft in
+    // that slot so the small KV-only split can stay in the other one.
+    if (backend_ctx->plan_slots > 0) {
+        backend_ctx->select_plan(cgraph->uid);
+    } else {
+        backend_ctx->select_slot(view_set != 1 && cgraph->n_nodes <= 256);
+    }
+    const auto & generations = backend_ctx->generations;
+    const bool needs_rebuild = !cgraph->uid || cgraph->uid != backend_ctx->uid ||
+        std::any_of(generations.begin(), generations.end(), [](const auto & gen) { return gen.expired(); });
 
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
@@ -2239,10 +2449,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 used_buffers.emplace(cgraph->nodes[i]->buffer);
             }
         }
+        backend_ctx->generations.clear();
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
-            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
+            auto & views = buf_ctx->views();
+            backend_ctx->generations.emplace_back(views.generation);
+            views.next = views.current ^ 1;
+            ggml_backend_meta_simple_tensor_container & stc = views.containers[views.next];
             for (ggml_context_ptr & ctx : stc.ctxs) {
                 ggml_reset(ctx.get());
             }
@@ -2490,11 +2703,23 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->max_tmp_size = max_tmp_size;
         }
 
-        if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
-            backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
+        const bool compact = backend_ctx->plan_slots > 0;
+        if (compact || max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
+            backend_ctx->max_subgraphs = compact ? n_subgraphs : std::max(backend_ctx->max_subgraphs, n_subgraphs);
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
+            // with plan slots, size each subgraph to its own node count
+            auto subgraph_nodes = [&](size_t i) -> int {
+                if (!compact) {
+                    return backend_ctx->max_nnodes;
+                }
+                const auto & cg = backend_ctx->backend_configs[0].cgraphs;
+                return (i + 1 < n_subgraphs ? cg[i + 1].offset : cgraph->n_nodes) - cg[i].offset;
+            };
+            size_t mem_per_device_graphs_main = 0;
+            for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
+                mem_per_device_graphs_main += ggml_graph_overhead_custom(subgraph_nodes(i), cgraph->grads);
+            }
             const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
             const size_t mem_per_device_nodes_aux = n_nodes_per_device*backend_ctx->max_subgraphs*ggml_tensor_overhead();
             const ggml_init_params params = {
@@ -2506,7 +2731,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
                 for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
-                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_nnodes, /*grads =*/ false);
+                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), subgraph_nodes(i), /*grads =*/ false);
                 }
             }
             backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*backend_ctx->max_subgraphs);
@@ -2519,6 +2744,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
 
+        std::vector<ggml_backend_meta_context::subgraph_uid> * known_uids = nullptr;
+        if (cgraph->uid != 0) {
+            const size_t max_graphs = std::max<size_t>(16, 2*(backend_ctx->plan_slots + 2));
+            if (backend_ctx->subgraph_uids.size() >= max_graphs && backend_ctx->subgraph_uids.count(cgraph->uid) == 0) {
+                backend_ctx->subgraph_uids.clear();
+            }
+            known_uids = &backend_ctx->subgraph_uids[cgraph->uid];
+            known_uids->resize(n_backends*n_subgraphs, {0, 0, 0});
+        }
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
             for (size_t i_graph = 0; i_graph < n_subgraphs; i_graph++) {
@@ -2534,7 +2768,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     const size_t hash_pos_ij = ggml_hash_insert(&cgraph_ij->visited_hash_set, node_ij);
                     cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
                 }
-                cgraph_ij->uid = ggml_graph_next_uid();
+                if (known_uids != nullptr) {
+                    auto & known = (*known_uids)[j*n_subgraphs + i_graph];
+                    if (known.uid == 0 || known.offset != (int) i_node_start || known.n_nodes != cgraph_ij->n_nodes) {
+                        known = {ggml_graph_next_uid(), (int) i_node_start, cgraph_ij->n_nodes};
+                    }
+                    cgraph_ij->uid = known.uid;
+                } else {
+                    cgraph_ij->uid = ggml_graph_next_uid();
+                }
             }
         }
     }
@@ -2688,7 +2930,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-        for (size_t j = 0; j < n_backends; j++) {
+        for (size_t k = 0; k < n_backends; k++) {
+            const size_t j = ggml_backend_meta_rank_order(k, n_backends);
             auto & bcj = backend_ctx->backend_configs[j];
             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
             if (status != GGML_STATUS_SUCCESS) {

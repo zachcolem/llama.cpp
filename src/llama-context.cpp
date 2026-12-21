@@ -427,6 +427,19 @@ llama_context::llama_context(
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
+        const char * reuse = getenv("LLAMA_MTP_REUSE");
+        mtp_reuse = reuse && atoi(reuse) == 1 && !graph_reuse_disable &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+
+        // the MTP context keeps its draft graph in sched_mtp, so its width slots only hold the catch-up graphs
+        const char * slots = getenv("LLAMA_WIDTH_SLOTS");
+        const int n_slots = slots ? atoi(slots) : 0;
+        if (n_slots > 0 && !graph_reuse_disable && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || mtp_reuse)) {
+            width_slots_max = (uint32_t) std::min(n_slots, 16);
+            LLAMA_LOG_INFO("%s: width slots: separate graphs for ubatches of 1..%u tokens\n", __func__, width_slots_max);
+        }
+
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
@@ -858,6 +871,8 @@ void llama_context::sched_new(const sched_params & params) {
         : ggml_backend_sched_new(
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
 
+    sched_mtp.reset();
+    width_slots.clear();
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -1006,6 +1021,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_res_mtp_active = nullptr;
+    width_slots_invalidate();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1180,6 +1197,20 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // SPLIT_MODE_TENSOR: the candidates are [k, n_devices] indices local to each device's slice of the vocabulary
+    if (!sampling_candidates_parts.empty()) {
+        const int64_t n_parts = model.get_split_state_ud.n_devices;
+        const int64_t n_part  = model.vocab.n_tokens() / n_parts;
+        for (const auto & [row, count] : sampling_candidates_parts) {
+            llama_token * ids = sampling.candidates.data + (size_t) row * model.vocab.n_tokens();
+            const int64_t k   = count / n_parts;
+            for (int64_t i = 0; i < count; i++) {
+                ids[i] += (i / k) * n_part;
+            }
+        }
+        sampling_candidates_parts.clear();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -1282,6 +1313,8 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        gf_res_mtp_active = nullptr;
+        width_slots_invalidate();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -1987,11 +2020,35 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        static bool warned = false;
-        if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
-            warned = true;
+    // With SPLIT_MODE_TENSOR each device holds a slice of the logits. A chain that starts with top-k can still
+    // reduce them on the backend: every device returns the top-k of its slice and the host samples from the union.
+    // That needs equal slices and a chain whose first active sampler is top-k.
+    const auto tensor_top_k = [&]() {
+        const float * ts = model.tensor_split(); // null or all zeros: equal slices
+        if ((ts != nullptr && !std::all_of(ts, ts + model.get_split_state_ud.n_devices, [](float x) { return x == 0.0f; })) ||
+                model.vocab.n_tokens() % model.get_split_state_ud.n_devices != 0 ||
+                sampler->iface->backend_init == nullptr || sampler->iface->backend_apply == nullptr) {
+            return false;
+        }
+        for (int i = 0; i < llama_sampler_chain_n(sampler); i++) {
+            const char * name = llama_sampler_name(llama_sampler_chain_get(sampler, i));
+            if (name[0] == '?' || strcmp(name, "logit-bias") == 0) {
+                continue; // disabled sampler, or a logit bias (kept on the host; the chain checks it)
+            }
+            return strcmp(name, "top-k") == 0;
+        }
+        return false;
+    };
+
+    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !tensor_top_k()) {
+        static std::string warned;
+        std::string names;
+        for (int i = 0; i < llama_sampler_chain_n(sampler); i++) {
+            names += std::string(i ? " " : "") + llama_sampler_name(llama_sampler_chain_get(sampler, i));
+        }
+        if (warned != names) {
+            LLAMA_LOG_WARN("%s: with SPLIT_MODE_TENSOR backend sampling needs a chain that starts with top-k and equal device slices; using CPU (chain: %s)\n", __func__, names.c_str());
+            warned = names;
         }
         if (sampling.samplers.count(seq_id) > 0) {
             sched_need_reserve = true;
@@ -2009,7 +2066,21 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            llama_sampler_backend_parts(sampler);
+        }
+
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !llama_sampler_backend_parts_ok(sampler)) {
+            // e.g. a logit bias that raises a logit, or more candidates than a device can return
+            LLAMA_LOG_WARN("%s: with SPLIT_MODE_TENSOR this chain cannot use a per-device top-k; using CPU\n", __func__);
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
+        }
 
         sampling.samplers[seq_id] = sampler;
 
@@ -2112,7 +2183,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+        LLAMA_LOG_DEBUG("%s: reusing previous graph type=%d tokens=%u outputs=%u\n", __func__, (int) gtype, ubatch.n_tokens, n_outputs);
 
         n_reused++;
     } else {
@@ -2686,7 +2757,86 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // Keep the selected scheduler through async output extraction.
+        // Both use the same backend streams, but independent compute buffers:
+        // tensor mode recycles per-rank tensor metadata on allocation.
+        const bool draft = mtp_reuse && n_outputs > 0 && !sched_params_cur.parallel && !moe_cache;
+        if (draft && !sched_mtp) {
+            sched_mtp.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+            ggml_backend_sched_set_copy_callback(sched_mtp.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(sched_mtp.get(), sched_graph_realloc, this);
+        }
+        // A width slot takes small ubatches of one output class: the target's verify ubatches (every token an output)
+        // and the MTP catch-up ubatches (no outputs). Each width keeps its own graph, allocation and meta views.
+        width_slot * wslot = nullptr;
+        if (!draft && width_slots_max > 0 && ubatch.n_tokens <= width_slots_max && !sched_params_cur.parallel && !moe_cache &&
+                (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? n_outputs == 0 : n_outputs == (int32_t) ubatch.n_tokens)) {
+            if (width_slots.size() < width_slots_max) {
+                width_slots.resize(width_slots_max);
+            }
+            wslot = &width_slots[ubatch.n_tokens - 1];
+            if (!wslot->sched) {
+                // start small: the scheduler grows to twice the first graph it allocates (ggml_backend_sched_fit_graph),
+                // instead of holding hash tables and split metadata for graph_max_nodes() per slot
+                wslot->sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                        std::min<size_t>(sched_params_cur.max_nodes, 256), false, sched_params_cur.op_offload));
+                ggml_backend_sched_set_copy_callback(wslot->sched.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_realloc_callback(wslot->sched.get(), sched_graph_realloc, this);
+                wslot->res = std::make_unique<llm_graph_result>(graph_max_nodes());
+                wslot->active = nullptr;
+            }
+        }
+        struct scheduler_scope {
+            llama_context & ctx;
+            ggml_backend_sched_ptr * sched_other;
+            llm_graph_result ** active_other;
+            llm_graph_result_ptr * res_other;
+            int res_index;
+            int view_set;
+            int previous = 0;
+            void exchange() {
+                if (sched_other) {
+                    ctx.sched.swap(*sched_other);
+                    std::swap(ctx.gf_res_prev_active, *active_other);
+                }
+                if (res_other) {
+                    ctx.gf_res_prev[res_index].swap(*res_other);
+                }
+            }
+            scheduler_scope(llama_context & owner, ggml_backend_sched_ptr * s, llm_graph_result ** a, llm_graph_result_ptr * r, int ri, int vs)
+                : ctx(owner), sched_other(s), active_other(a), res_other(r), res_index(ri), view_set(vs) {
+                if (sched_other) {
+                    previous = ggml_backend_meta_set_view_set(view_set);
+                }
+                exchange();
+            }
+            ~scheduler_scope() {
+                exchange();
+                if (sched_other) {
+                    ggml_backend_meta_set_view_set(previous);
+                }
+            }
+        };
+        // view set 1 belongs to the MTP drafts, 2.. to the width slots
+        ggml_backend_sched_ptr * scope_sched  = draft ? &sched_mtp : wslot ? &wslot->sched : nullptr;
+        llm_graph_result **      scope_active = draft ? &gf_res_mtp_active : wslot ? &wslot->active : nullptr;
+        scheduler_scope scope(*this, scope_sched, scope_active, wslot ? &wslot->res : nullptr, n_outputs > 0,
+                draft ? 1 : wslot ? 1 + (int) ubatch.n_tokens : 0);
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (wslot && res) {
+            size_t total = 0;
+            for (auto & backend : backends) {
+                total += ggml_backend_sched_get_buffer_size(sched.get(), backend.get());
+            }
+            if (total != wslot->logged) {
+                wslot->logged = total;
+                LLAMA_LOG_INFO("%s: width slot %u (%s): compute buffers %.2f MiB\n", __func__, ubatch.n_tokens,
+                        cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "MTP catch-up" : "verify", total/1024.0/1024.0);
+            }
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2850,6 +3000,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && sampling.candidates.has_data()) {
+                // each device returned indices into its own slice of the vocabulary, see synchronize()
+                if (n_outputs_prev == 0) {
+                    sampling_candidates_parts.clear();
+                }
+                for (size_t i = 0; i < res->t_candidates.size(); ++i) {
+                    if (res->t_candidates[i] != nullptr) {
+                        sampling_candidates_parts.emplace_back(n_outputs_prev + i, (uint32_t) ggml_nelements(res->t_candidates[i]));
+                    }
+                }
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -3338,6 +3500,8 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gf_res_mtp_active = nullptr;
+    width_slots_invalidate();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4568,6 +4732,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (sched_mtp) {
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(sched_mtp.get(), backend);
+            }
+            for (const auto & slot : width_slots) {
+                if (slot.sched) {
+                    ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                }
+            }
         }
     }
     return ret;
@@ -4731,6 +4903,8 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gf_res_mtp_active = nullptr;
+            width_slots_invalidate();
             res->reset();
 
             auto * gf = model.build_graph(gparams);

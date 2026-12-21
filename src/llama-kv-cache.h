@@ -17,6 +17,9 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// n_kv padding in cells (LLAMA_KV_PAD, default 256)
+uint32_t llama_kv_cache_pad();
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

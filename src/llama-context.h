@@ -545,4 +545,35 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // SPLIT_MODE_TENSOR: (row, count) of sampled candidates that still hold indices local to each device's slice
+    std::vector<std::pair<uint32_t, uint32_t>> sampling_candidates_parts;
+
+    // Separate allocation for MTP output graphs. The ordinary scheduler
+    // retains the zero-output catch-up graph and the prefill reservation.
+    ggml_backend_sched_ptr sched_mtp;
+    llm_graph_result * gf_res_mtp_active = nullptr;
+    bool mtp_reuse = false;
+
+    // LLAMA_WIDTH_SLOTS=N (tensor split): keep a separate scheduler, graph
+    // result and meta view set for each small ubatch width 1..N, so that
+    // alternating verify widths (and MTP catch-up widths) replay their graphs
+    // instead of rebuilding, re-splitting and re-allocating them.
+    struct width_slot {
+        ggml_backend_sched_ptr sched;
+        llm_graph_result_ptr   res;
+        llm_graph_result     * active = nullptr;
+        size_t                 logged = 0; // compute buffer bytes last reported
+    };
+    std::vector<width_slot> width_slots;
+    uint32_t width_slots_max = 0;
+
+    void width_slots_invalidate() {
+        for (auto & slot : width_slots) {
+            slot.active = nullptr;
+            if (slot.res) {
+                slot.res->reset();
+            }
+        }
+    }
 };

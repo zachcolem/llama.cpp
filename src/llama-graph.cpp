@@ -4838,6 +4838,11 @@ void llm_graph_context::build_sampling() const {
         }
     }
 
+    if (n_rows == 0 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        // the meta backend has no split state for the empty logits, and nothing is sampled from this ubatch
+        return;
+    }
+
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);
     res->t_sampled_logits.resize(n_rows, nullptr);
@@ -4876,6 +4881,8 @@ void llm_graph_context::build_sampling() const {
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
                 /*.candidates   =*/ nullptr,
+                /*.n_parts      =*/ model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? (int32_t) model.get_split_state_ud.n_devices : 0,
+                /*.n_parts_extra =*/ 0,
             };
 
             assert(sampler->iface->backend_apply);

@@ -813,8 +813,22 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
     return *kpool_st;
 }
 
+// LLAMA_KV_ALIGN=1: size the pool list from n_kv rather than from the pool count, so that the pool list and the
+// attention cells change shape on the same ubatch. n_kv counts every used cell (draft cells included) and the pool
+// count only the complete pools, so they cross their 256-cell and 64-pool steps on different ubatches: two graph
+// rebuilds per boundary. The extra entries are padding (dummy cell, sentinel members, masked).
+static bool llama_kv_align() {
+    static const bool on = [] { const char * v = getenv("LLAMA_KV_ALIGN"); return v && atoi(v) == 1; }();
+    return on;
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    uint32_t n = kpool_pad(kpool_cur().n_pool_ub);
+    if (llama_kv_align() && get_idx() != nullptr) {
+        // n_pool_ub <= cells/kpool <= n_kv/kpool, so this bound is never below kpool_pad(n_pool_ub)
+        n = std::max(n, kpool_pad(get_idx()->get_n_kv() / mem->get_kpool()));
+    }
+    return n;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -844,7 +858,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == get_n_kpool());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);

@@ -1313,12 +1313,24 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+// LLAMA_KV_PAD=<cells>: pad n_kv (and n_kv_rows) to this many cells instead of 256, a multiple of 256.
+// A coarser pad changes the attention graph shape less often (fewer rebuilds at KV-size boundaries); the
+// padded cells are masked. Default 256, unchanged.
+uint32_t llama_kv_cache_pad() {
+    static const uint32_t pad = [] {
+        const char * v = getenv("LLAMA_KV_PAD");
+        const long   n = v ? atol(v) : 0;
+        return n >= 256 && n % 256 == 0 ? (uint32_t) n : 256u;
+    }();
+    return pad;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = llama_kv_cache_pad();
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1401,7 +1413,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const uint32_t n_pad_cur = llama_kv_cache_pad();
 
     uint32_t n_max = 0;
 

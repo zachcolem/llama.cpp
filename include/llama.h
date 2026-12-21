@@ -1427,6 +1427,11 @@ extern "C" {
         struct ggml_tensor * probs;
         struct ggml_tensor * sampled;
         struct ggml_tensor * candidates;
+
+        // > 1 when the logits are split evenly across this many devices along the vocabulary (SPLIT_MODE_TENSOR):
+        // a sampler that reduces the logits must then work on each device's slice, see llama_sampler_top_k
+        int32_t n_parts;
+        int32_t n_parts_extra;
     };
 
     // user code can implement the interface below in order to create custom llama_sampler

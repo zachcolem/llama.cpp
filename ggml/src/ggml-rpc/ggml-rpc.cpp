@@ -389,9 +389,49 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
     return hash;
 }
 
+// GGML_RPC_FAST_KEYS=1: the same layout fields, hashed a word at a time and skipping absent sources (the
+// byte-wise FNV over the full ~1.5 KB key dominated scheduler splits and allocations of large graphs on slow cores)
+static uint64_t op_layout_key_fast(const ggml_tensor * op) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    auto mix = [&h](uint64_t w) {
+        h ^= w + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+    };
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        const ggml_tensor * t = i == 0 ? op : op->src[i - 1];
+        if (t == nullptr) {
+            mix(0xffffffff00000000ULL | (uint64_t) i);
+            continue;
+        }
+        mix(((uint64_t) i << 32) | (uint32_t) t->type);
+        if (i == 0) {
+            mix((uint64_t) t->op);
+            uint64_t params[GGML_MAX_OP_PARAMS / sizeof(uint64_t)];
+            memcpy(params, t->op_params, sizeof(params));
+            for (uint64_t p : params) {
+                mix(p);
+            }
+        }
+        for (int j = 0; j < GGML_MAX_DIMS; j++) {
+            mix((uint64_t) t->ne[j]);
+            mix((uint64_t) t->nb[j]);
+        }
+    }
+    return h;
+}
+
 // full layout of the op and its sources, without ids, addresses, names and buffers
 // used as the cache key for both supports_op and get_alloc_size
 static uint64_t op_layout_key(const ggml_tensor * op) {
+    static const bool fast = [] {
+        const char * v = getenv("GGML_RPC_FAST_KEYS");
+        return v && atoi(v) == 1;
+    }();
+    if (fast) {
+        return op_layout_key_fast(op);
+    }
     struct op_layout_key_tensor {
         uint32_t type;
         uint32_t op;
@@ -530,6 +570,21 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 // No response
 static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
     uint8_t cmd_byte = cmd;
+    // A cached compute, reduction or small input fits in one TCP write.
+    // Send exactly the same bytes, preserving the flush at every boundary.
+    static const bool pack = [] {
+        const char * v = getenv("GGML_RPC_PACK_COMMANDS");
+        return v && atoi(v) == 1;
+    }();
+    if (pack && !payload_size && input_size <= 1024 && !strcmp(sock->transport_name(), "TCP")) {
+        uint8_t frame[1 + sizeof(input_size) + 1024];
+        frame[0] = cmd_byte;
+        memcpy(frame + 1, &input_size, sizeof(input_size));
+        if (input_size) {
+            memcpy(frame + 1 + sizeof(input_size), input, input_size);
+        }
+        return sock->send_data(frame, 1 + sizeof(input_size) + input_size) && sock->flush();
+    }
     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
         return false;
     }
@@ -621,6 +676,7 @@ public:
             return false;
         }
         queue.push(value);
+        pending.fetch_add(1, std::memory_order_relaxed);
         cvar.notify_all();
         return true;
     }
@@ -646,6 +702,11 @@ public:
         return true;
     }
 
+    // Include the command currently being processed, even after pop().
+    // There is one worker. Publish its output before reporting idle.
+    void completed() { pending.fetch_sub(1, std::memory_order_release); }
+    bool idle() const { return pending.load(std::memory_order_acquire) == 0; }
+
     void interrupt() {
         std::unique_lock<std::mutex> lock(mutex);
         interrupted = true;
@@ -654,6 +715,7 @@ public:
     }
 
 private:
+    std::atomic_size_t pending{0};
     bool interrupted = false;
     std::queue<T> queue;
     std::mutex mutex;
@@ -742,6 +804,9 @@ private:
 
     rpc_dispatcher_flags flags = {};
 
+    size_t n_coalesced_writes = 0; // GGML_RPC_COALESCE statistics, dispatcher thread only
+    size_t n_coalesced_cmds   = 0;
+
     std::atomic_uint busy_spin_users = 0;
     std::atomic_bool running;
     std::thread      thread;
@@ -807,6 +872,9 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
 }
 
 void rpc_dispatcher::synchronize() {
+    if (queue.idle()) {
+        return;
+    }
     // to ensure all messages are processed, submit dummy message and wait for it to complete
     auto msg = std::make_shared<rpc_msg>();
     msg->cmd = RPC_CMD_NONE;
@@ -865,6 +933,57 @@ void rpc_dispatcher::work() {
         } else if (!queue.pop(&msg_ptr)) {
             break;
         }
+        // GGML_RPC_COALESCE=1: a fire-and-forget command and the ones queued right behind it go out in one TCP write.
+        // The byte stream is the same as one command per write; only the number of writes and segments changes.
+        // GGML_RPC_COALESCE=2 also prints the number of writes and commands when the dispatcher stops
+        static const bool coalesce = [] { const char * v = getenv("GGML_RPC_COALESCE"); return v && atoi(v) >= 1; }();
+        static constexpr size_t COALESCE_MAX = 256*1024;
+        auto frame_size = [](const rpc_msg & m) { return 1 + sizeof(uint64_t) + m.input_size + m.payload_size; };
+        auto can_batch = [&](const rpc_msg & m) { return m.cmd != RPC_CMD_NONE && !m.output && frame_size(m) <= COALESCE_MAX/4; };
+        if (coalesce && can_batch(*msg_ptr) && !strcmp(sock->transport_name(), "TCP")) {
+            std::vector<rpc_msg_ptr> batch = { msg_ptr };
+            std::vector<uint8_t> buf;
+            buf.reserve(COALESCE_MAX);
+            auto append = [&](const rpc_msg & m) {
+                const uint8_t  cmd_byte = m.cmd;
+                const uint64_t request_size = m.input_size + m.payload_size;
+                buf.push_back(cmd_byte);
+                buf.insert(buf.end(), (const uint8_t *) &request_size, (const uint8_t *) &request_size + sizeof(request_size));
+                if (m.input_size) {
+                    buf.insert(buf.end(), (const uint8_t *) m.input.get(), (const uint8_t *) m.input.get() + m.input_size);
+                }
+                if (m.payload_size) {
+                    buf.insert(buf.end(), (const uint8_t *) m.payload, (const uint8_t *) m.payload + m.payload_size);
+                }
+            };
+            append(*msg_ptr);
+            rpc_msg_ptr held;
+            while (buf.size() < COALESCE_MAX) {
+                rpc_msg_ptr next;
+                if (!queue.try_pop(&next)) {
+                    break;
+                }
+                if (!can_batch(*next) || buf.size() + frame_size(*next) > COALESCE_MAX) {
+                    held = next; // processed below, after the batch, in queue order
+                    break;
+                }
+                append(*next);
+                batch.push_back(next);
+            }
+            LOG_DBG3("[%s] coalesced %zu commands, %zu bytes\n", __func__, batch.size(), buf.size());
+            RPC_STATUS_ASSERT(sock->send_data(buf.data(), buf.size()) && sock->flush());
+            n_coalesced_writes++;
+            n_coalesced_cmds += batch.size();
+            for (auto & m : batch) {
+                m->completion.set_value();
+                queue.completed();
+            }
+            last_cmd = std::chrono::steady_clock::now();
+            if (!held) {
+                continue;
+            }
+            msg_ptr = held;
+        }
         if (msg_ptr->cmd != RPC_CMD_NONE) {
             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
@@ -885,6 +1004,7 @@ void rpc_dispatcher::work() {
             LOG_DBG3("[%s] sync barrier\n", __func__);
         }
         msg_ptr->completion.set_value();
+        queue.completed();
         last_cmd = std::chrono::steady_clock::now();
     }
 }
@@ -895,6 +1015,10 @@ rpc_dispatcher::~rpc_dispatcher() {
     sock = nullptr;
     if (thread.joinable()) {
         thread.join();
+    }
+    static const bool stats = [] { const char * v = getenv("GGML_RPC_COALESCE"); return v && atoi(v) == 2; }();
+    if (stats && n_coalesced_writes > 0) {
+        fprintf(stderr, "RPC coalesce: %zu commands in %zu writes\n", n_coalesced_cmds, n_coalesced_writes);
     }
 }
 
@@ -1057,6 +1181,16 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
         return;
     }
+    // SET_TENSOR has no reply. For small graph inputs, own the bytes before
+    // returning and let the dispatcher send them in order with GRAPH_COMPUTE.
+    // Keep the zero-copy payload path for weights and large uploads.
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && size <= 64*1024) {
+        rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
+        writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+        writer.write_bytes(data, size);
+        ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, writer.data(), writer.size());
+        return;
+    }
     // | rpc_msg_set_tensor_req | data (size bytes) |
     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
@@ -1072,6 +1206,13 @@ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, 
     writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
     for (size_t i = 0; i < n_copies; i++) {
         writer.write_bytes((const char *) data + i*stride_data, size);
+    }
+    // A split weight can be strided on the host but contiguous on this rank.
+    // Reuse the regular weight cache on the packed bytes, excluding the header.
+    if (stride_tensor == size && rpc_use_hash_cache(*ctx->dispatcher, tensor, size*n_copies)) {
+        const auto * packed = writer.buf->data() + sizeof(rpc_msg_tensor_2d_req);
+        ggml_backend_rpc_buffer_set_tensor(buffer, tensor, packed, offset, size*n_copies);
+        return;
     }
     ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
 }
@@ -1316,7 +1457,8 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
 }
 
 // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
+static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited,
+        const std::unordered_set<ggml_tensor*> * nodes) {
     if (tensor == nullptr) {
         return;
     }
@@ -1324,11 +1466,20 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
         return;
     }
     visited.insert(tensor);
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
-    }
-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
     rpc_tensor result = serialize_tensor(tensor, dispatcher);
+    // A prior split already materialized this input on the same server.
+    // Preserve views (including their full alias chain) and all scheduled
+    // nodes. Stop only at an allocated non-view outside this compute list.
+    if (nodes && !nodes->count(tensor) && result.buffer && !tensor->view_src && tensor->op != GGML_OP_NONE) {
+        result.op = GGML_OP_NONE;
+        memset(result.op_params, 0, sizeof(result.op_params));
+        memset(result.src, 0, sizeof(result.src));
+    } else {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited, nodes);
+        }
+        add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited, nodes);
+    }
     const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
     if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
         result.use_count = cgraph->use_counts[hash_pos];
@@ -1337,12 +1488,17 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
 }
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
+static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
+        bool materialized_inputs = false) {
     const uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
+    std::unordered_set<ggml_tensor*> nodes;
+    if (materialized_inputs) {
+        nodes.insert(cgraph->nodes, cgraph->nodes + n_nodes);
+    }
     for (uint32_t i = 0; i < n_nodes; i++) {
-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited, materialized_inputs ? &nodes : nullptr);
     }
     const uint32_t n_tensors = tensors.size();
     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
@@ -1372,7 +1528,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
             }
             device_graph_uids.insert(cgraph->uid);
         }
-        rpc_writer writer = serialize_graph(device, cgraph, this);
+        // Opt in for backends that do not inspect the producer of external
+        // inputs. Leave SUPPORTS_OP_BATCH and the default wire graph intact.
+        static const bool trim = [] {
+            const char * v = getenv("GGML_RPC_GRAPH_INPUTS");
+            return v && atoi(v) == 1;
+        }();
+        rpc_writer writer = serialize_graph(device, cgraph, this, trim);
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
     }
@@ -3279,7 +3441,10 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
             return false;
         }
     }
-    for (size_t i = 0; i < n_ranks; i++) {
+    // GGML_META_REMOTE_FIRST=1: the last (remote) rank first, as in the meta backend's dispatch
+    static const bool remote_first = [] { const char * v = getenv("GGML_META_REMOTE_FIRST"); return v && atoi(v) == 1; }();
+    for (size_t k = 0; k < n_ranks; k++) {
+        const size_t i = remote_first ? n_ranks - 1 - k : k;
         comm_ctx->ranks[i].dispatcher->call_async<RPC_CMD_COMM_ALLREDUCE>({ comm_ctx->ranks[i].device, serialize_tensor(tensors[i]) });
     }
     return true;
