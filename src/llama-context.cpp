@@ -2771,7 +2771,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // and the MTP catch-up ubatches (no outputs). Each width keeps its own graph, allocation and meta views.
         width_slot * wslot = nullptr;
         if (!draft && width_slots_max > 0 && ubatch.n_tokens <= width_slots_max && !sched_params_cur.parallel && !moe_cache &&
-                (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? n_outputs == 0 : n_outputs == (int32_t) ubatch.n_tokens)) {
+                (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? n_outputs == 0 : n_outputs == ubatch.n_tokens)) {
             if (width_slots.size() < width_slots_max) {
                 width_slots.resize(width_slots_max);
             }
