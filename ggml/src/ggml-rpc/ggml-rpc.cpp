@@ -1849,8 +1849,8 @@ static bool rpc_check_node(const ggml_tensor * node) {
 
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir, const std::string & bind_host)
+        : backends(std::move(all_backends)), cache_dir(cache_dir), bind_host(bind_host) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
@@ -1940,6 +1940,7 @@ private:
 
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
+    const std::string bind_host;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
@@ -2684,7 +2685,8 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
 
     // Rank 0 listens and accepts world-1 peers; every other rank connects back to it.
     if (request.rank == 0) {
-        socket_ptr srv = socket_t::create_server("0.0.0.0", request.port);
+        // The bootstrap listener must honor the same interface restriction as the RPC listener.
+        socket_ptr srv = socket_t::create_server(bind_host.c_str(), request.port);
         if (srv == nullptr) {
             LOG_ERROR("[%s] failed to listen on comm port %u\n", __func__, request.port);
             return true;
@@ -3012,8 +3014,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             const std::string & bind_host, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, bind_host);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -3180,7 +3182,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
             return;
         }
         LOG_INFO("Accepted client connection\n");
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, host, client_socket);
         LOG_INFO("Client connection closed\n");
     }
     rpc_transport_shutdown();
