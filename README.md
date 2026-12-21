@@ -1,5 +1,9 @@
 # llama.cpp
 
+> **AGX Mesh fork** · For tensor-parallel inference on Apple Silicon Linux, start with
+> [the fork guide](AGX-MESH.md). It explains the RPC and Qwen4 changes.
+> The installation options and release badges below refer to upstream llama.cpp.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

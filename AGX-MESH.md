@@ -4,6 +4,15 @@ This branch starts at upstream llama.cpp commit `e922afc6eaafefa3aafe1ef5a806643
 
 When the Qwen4 MTP draft context requests masked hidden states and zero output rows during catch-up, its graph keeps the KV cache and index updates and skips layers whose outputs are unused. The optimization is compiled into this build and requires no `kv.so` preload.
 
+## Build for Apple Silicon Linux
+
+Use this fork alongside `agx-mesh`, `ggml-agx`, `agx-runtime` and `boltlink`.
+From the `agx-mesh` checkout, run `./build.sh verify` and then
+`JOBS=2 ./build.sh all g13s`. This builds the coordinator, workers and
+loadable backend against the same ggml headers. The upstream binaries
+lack the fork's scheduler and RPC changes. Start with the hardware guide
+in `agx-mesh` before starting a worker.
+
 ## Build a CPU configuration on macOS
 
 Build both the client and the worker from this revision. Install CMake and a C/C++ toolchain first.
