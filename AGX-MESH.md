@@ -1,12 +1,14 @@
 # AGX Mesh changes to llama.cpp
 
+Part of [**agx-mesh**](https://github.com/zachcolem/agx-mesh), which runs one language model across several Macs on Linux.
+
 This branch starts at upstream llama.cpp commit `e922afc6eaafefa3aafe1ef5a806643171b46841`. The fork adds experimental tensor-split inference changes, optional TCP pipelining for queued tensor reads, a fix that makes the rank-zero bootstrap listener use the RPC server's bind address, and a Qwen4 MTP catch-up optimization. See the [upstream RPC guide](tools/rpc/README.md) for the existing server options and device setup.
 
 When the Qwen4 MTP draft context requests masked hidden states and zero output rows during catch-up, its graph keeps the KV cache and index updates and skips layers whose outputs are unused. The optimization is compiled into this build and requires no `kv.so` preload.
 
 ## Build for Apple Silicon Linux
 
-Use this fork alongside `agx-mesh`, `ggml-agx`, `agx-runtime` and `boltlink`.
+Use this fork alongside `agx-mesh` and `boltlink`.
 From the `agx-mesh` checkout, run `./build.sh verify` and then
 `JOBS=2 ./build.sh all g13s`. This builds the coordinator, workers and
 loadable backend against the same ggml headers. The upstream binaries
