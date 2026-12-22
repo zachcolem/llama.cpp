@@ -3484,6 +3484,9 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
         for (const auto & rank : ranks) {
             rank.dispatcher->busy_spin_release();
         }
+        if (getenv("GGML_RPC_REQUIRE_COMM")) {
+            GGML_ABORT("the direct link between the workers did not start, see the worker logs");
+        }
         return nullptr;
     }
     LOG_INFO("%s: pairwise communicator initialized (%s <-> %s)\n", __func__,
