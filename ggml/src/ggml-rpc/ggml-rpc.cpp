@@ -2868,6 +2868,12 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
     // wait for the pending subgraph that produced this partial
     ggml_backend_synchronize(backend);
 
+    // a disabled node was never computed, so this rank's partial is garbage: contribute zeros
+    if ((t_dst->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        const std::vector<uint8_t> zeros(nbytes);
+        ggml_backend_tensor_set(t_dst, zeros.data(), 0, nbytes);
+    }
+
     ggml_tensor * t_wire_send = nullptr;
     ggml_tensor * t_wire_recv = nullptr;
     if (wire_bf16) {
@@ -3504,15 +3510,12 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     if (ne == 0) {
         return true;
     }
+    // A rank with a disabled node (its slice is empty) has garbage in its partial and must
+    // contribute zeros. The flag travels with the tensor and the server side handles it.
     for (size_t i = 0; i < n_ranks; i++) {
         if (tensors[i] == nullptr || tensors[i]->type != GGML_TYPE_F32 || ggml_nelements(tensors[i]) != ne ||
                 !ggml_is_contiguously_allocated(tensors[i]) ||
                 tensors[i]->buffer == nullptr || !ggml_backend_buffer_is_rpc(tensors[i]->buffer)) {
-            return false;
-        }
-        // a rank with a disabled node has garbage in its partial and must contribute zeros,
-        // which only the fallback path handles
-        if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             return false;
         }
     }
